@@ -10,7 +10,7 @@
  * and runs towards the observer in the direction direction[i] = +1 or -1 of
  * that coordinate. Gas is in front of the start if
  *      xi = direction * (x - start)  (mod box)
- * lies in [0, front_length). A particle contributes only the part of its kernel
+ * lies in [0, front_length[i]). A particle contributes only the part of its kernel
  * that is in front; the cut is made in real space, before the gas is moved to
  * its redshift-space position.
  *
@@ -24,7 +24,7 @@
 class StartInterp: public LineAbsorption
 {
     public:
-        StartInterp(const int nbins_i, const int npad_i, const double lambda, const double gamma, const double fosc, const double amumass, const double boxsize, const double velfac, const double atime, const double cofm[], const int axis[], const int NumLos, const int kernel, const double tautail, const double start[], const int direction[], const double front_length);
+        StartInterp(const int nbins_i, const int npad_i, const double lambda, const double gamma, const double fosc, const double amumass, const double boxsize, const double velfac, const double atime, const double cofm[], const int axis[], const int NumLos, const int kernel, const double tautail, const double start[], const int direction[], const double front_length[]);
 
         /* Number of output pixels per sightline. */
         int nout() const { return nbins + 2*npad; }
@@ -55,7 +55,7 @@ class StartInterp: public LineAbsorption
         const double dvbin;
         const double * const start;
         const int * const direction;
-        const double front_length;
+        const double * const front_length;
         IndexTable sort_los_table;
 };
 

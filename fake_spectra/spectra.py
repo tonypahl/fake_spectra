@@ -34,6 +34,7 @@ from . import unitsystem
 from . import voigtfit
 from . import spec_utils
 from . import fluxstatistics as fstat
+from . import lyc
 from ._spectra_priv import _Particle_Interpolate, _Particle_Interpolate_Start
 
 from .cloudy_tables import convert_cloudy
@@ -82,21 +83,24 @@ class Spectra:
                      read from disc, so a large file can be used without the memory to hold
                      all of it. Everything per-sightline (cofm, axis, NumLos, and the lazily
                      loaded optical depths and column densities) refers to the subset.
-            start - Start point of each sightline, shape (NumLos,), in comoving kpc/h along its axis,
-                     for get_colden_vel and get_tau_start. Only gas in front of the start counts. None
-                     (the default) leaves every other method unchanged.
+            start - Start point of each sightline, shape (NumLos,), a coordinate along its axis in
+                     comoving code length units (as cofm: kpc/h by default), for get_colden_vel and
+                     get_tau_start. Only gas in front of the start counts, decided in real space.
+                     None (the default) leaves every other method unchanged.
             direction - Direction from the start towards the observer along each sightline's axis:
                      +1 or -1, shape (NumLos,). Required with start.
-            front_length - Length in front of the start (comoving kpc/h) from which gas counts.
-                     Defaults to the box size.
+            front_length - Length in front of the start (code length units) from which gas counts:
+                     a number or one per sightline, in (0, box]. Defaults to the box size.
             lyc_pad - Padding (km/s) at each end of the velocity grid of get_colden_vel and
                      get_tau_start, for gas moved past the ends of the front interval by its
-                     peculiar velocity. Rounded up to whole pixels.
+                     peculiar velocity. Rounded up to whole pixels. Defaults to 2000 km/s.
+            When reloading a savefile which has start points, start, direction, front_length and
+            lyc_pad must be None or agree with the stored values.
     """
     def __init__(self, num, base, cofm, axis, MPI=None, nbins=None, res=1., cdir=None, savefile="spectra.hdf5",
                  savedir=None, reload_file=False, spec_res = 0,load_halo=False, units=None, sf_neutral=True, turn_off_selfshield=False,
                  quiet=False, load_snapshot=True, gasprop=None, gasprop_args=None, kernel=None, use_external_Hz=None,
-                 sightlines=None, start=None, direction=None, front_length=None, lyc_pad=2000.):
+                 sightlines=None, start=None, direction=None, front_length=None, lyc_pad=None):
 
         #Present for compatibility. Functionality moved to HaloAssignedSpectra
         _= load_halo
@@ -269,13 +273,15 @@ class Spectra:
             # check if you asked for different H(z) than the one in the file
             if use_external_Hz:
                 assert np.isclose(self.Hz,use_external_Hz,rtol=1e-4),'Hz error'
-            if self.start is None and start is not None:
+            if self.start is not None:
+                self._check_stored_start(start, direction, front_length, lyc_pad)
+            else:
                 self._set_start(start, direction)
         if self.start is not None:
             if self.front_length is None:
-                self.front_length = self.box if front_length is None else float(front_length)
+                self.front_length = self._front_length_array(self.box if front_length is None else front_length)
             if self.npad is None:
-                self.npad = int(np.ceil(lyc_pad / self.dvbin))
+                self.npad = int(np.ceil((2000. if lyc_pad is None else lyc_pad) / self.dvbin))
         #Species we can use: Z is total metallicity
         self.species = ['H', 'He', 'C', 'N', 'O', 'Ne', 'Mg', 'Si', 'Fe', 'Z']
         #Solar abundances from Asplund 2009 / Grevasse 2010 (which is used in Cloudy 13, Hazy Table 7.4).
@@ -320,10 +326,30 @@ class Spectra:
         self.start = start
         self.direction = direction
 
+    def _front_length_array(self, front_length):
+        """front_length as one value per sightline, checked to be in (0, box]."""
+        front_length = np.array(np.broadcast_to(front_length, (np.size(self.axis),)), dtype=np.float64)
+        if np.any(front_length <= 0) or np.any(front_length > self.box):
+            raise ValueError("front_length must be in (0, box]")
+        return front_length
+
+    def _check_stored_start(self, start, direction, front_length, lyc_pad):
+        """Raise if start arguments passed when reloading a savefile differ from the stored ones."""
+        nlos = np.size(self.axis)
+        checks = (("start", start, self.start), ("direction", direction, self.direction),
+                  ("front_length", front_length, self.front_length))
+        for name, given, stored in checks:
+            if given is not None and not np.array_equal(np.broadcast_to(given, (nlos,)), stored):
+                raise ValueError("%s differs from the one stored in %s" % (name, self.savefile))
+        if lyc_pad is not None and int(np.ceil(lyc_pad / self.dvbin)) != self.npad:
+            raise ValueError("lyc_pad differs from the one stored in %s" % self.savefile)
+
     def start_velocity_offsets(self, edges=False):
         """Velocity offsets (km/s) of the pixels of get_colden_vel and get_tau_start: pixel centres,
         or with edges=True the nbins + 2 npad + 1 pixel edges. Offsets are measured from the start
         towards the observer, along direction, from the Hubble velocity of the start point."""
+        if self.start is None:
+            raise ValueError("No start points: pass start and direction to the constructor")
         nout = self.nbins + 2 * self.npad
         if edges:
             return (np.arange(nout + 1) - self.npad) * self.dvbin
@@ -332,7 +358,9 @@ class Spectra:
     def lyc_cosmology(self):
         """The cosmology argument of lyc.lyc_tau and lyc.offset_redshifts for these spectra:
         maps velocity offsets back to comoving distance, as lyc_tigm stitches boxes."""
-        return {"velfac": self.velfac, "omega_m": self.OmegaM, "omega_l": self.OmegaLambda}
+        #velfac is per code length unit; lyc.py wants km/s per comoving kpc/h.
+        velfac_kpch = self.velfac * 3.085678e21 / self.units.UnitLength_in_cm
+        return {"velfac": velfac_kpch, "omega_m": self.OmegaM, "omega_l": self.OmegaLambda}
 
     def save_file(self):
         """
@@ -409,11 +437,11 @@ class Spectra:
         """Save the start points and the arrays computed from them."""
         f["spectra"]["start"] = self.start
         f["spectra"]["direction"] = self.direction
+        f["spectra"]["front_length"] = self.front_length
         for name, array in (("colden_vel", self.colden_vel), ("tau_start", self.tau_start)):
             grp_grid = f.create_group(name)
             grp_grid.attrs["npad"] = self.npad
             grp_grid.attrs["dvbin"] = self.dvbin
-            grp_grid.attrs["front_length"] = self.front_length
             self._save_multihash(array, grp_grid)
 
     def _load_all_multihash(self, array, array_name):
@@ -589,8 +617,8 @@ class Spectra:
             if "start" in grp:
                 self.start = self._load_sightlines(grp["start"])
                 self.direction = self._load_sightlines(grp["direction"])
+                self.front_length = self._load_sightlines(grp["front_length"])
                 self.npad = int(f["colden_vel"].attrs["npad"])
-                self.front_length = float(f["colden_vel"].attrs["front_length"])
                 grp = f["colden_vel"]
                 for elem in grp.keys():
                     for ion in grp[elem].keys():
@@ -818,10 +846,12 @@ class Spectra:
         elem_den = np.asarray(elem_den, dtype=np.float64)
         temp = np.asarray(temp, dtype=np.float64)
         hh = np.asarray(hh, dtype=np.float64)
-        vmax = np.max(np.abs(vel)) if np.size(vel) > 0 else 0.
+        #Line of sight velocity components only.
+        axes = np.unique(self.axis) - 1
+        vmax = np.max(np.abs(vel[:, axes])) if np.ndim(vel) == 2 and np.shape(vel)[0] > 0 else 0.
         if vmax > self.npad * self.dvbin:
-            warnings.warn("Peculiar velocity %g km/s exceeds the start grid padding %g km/s: some gas may fall off the grid" % (vmax, self.npad * self.dvbin))
-        return _Particle_Interpolate_Start(get_tau*1, self.nbins, self.npad, self.kernel_int, self.box, self.velfac, self.atime, line.lambda_X*1e-8, gamma_X, line.fosc_X, amumass, self.tautail, self.front_length, pos, vel, elem_den, temp, hh, self.axis, self.cofm, np.asarray(self.start, dtype=np.float64), np.asarray(self.direction, dtype=np.int32))
+            warnings.warn("Some particles move faster than the start grid padding (lyc_pad = %g km/s): any near a sightline and close to either end of the front interval fall off the grid" % (self.npad * self.dvbin))
+        return _Particle_Interpolate_Start(get_tau*1, self.nbins, self.npad, self.kernel_int, self.box, self.velfac, self.atime, line.lambda_X*1e-8, gamma_X, line.fosc_X, amumass, self.tautail, np.asarray(self.front_length, dtype=np.float64), pos, vel, elem_den, temp, hh, self.axis, self.cofm, np.asarray(self.start, dtype=np.float64), np.asarray(self.direction, dtype=np.int32))
 
     def get_mass_frac(self, elem, fn, npart):
         """Get the mass fraction of a given species from a snapshot.
@@ -1047,6 +1077,14 @@ class Spectra:
         if number >= 0:
             tau = tau[number, :]
         return tau
+
+    def get_lyc_tau(self, wave_obs, z_start=None, cross_section="powerlaw", **sigma_args):
+        """H I Lyman continuum optical depth of each sightline at observed wavelengths wave_obs
+        (Angstrom), from get_colden_vel, for a start at redshift z_start (default: the snapshot's).
+        See lyc.lyc_tau. Shape (NumLos, nwave)."""
+        z_start = self.red if z_start is None else z_start
+        return lyc.lyc_tau(self.get_colden_vel("H", 1), self.start_velocity_offsets(), z_start, wave_obs,
+                           self.lyc_cosmology(), cross_section=cross_section, **sigma_args)
 
     def get_density(self, elem, ion, force_recompute=False):
         """Get the density in each pixel for a given species, in units of [metal] ions cm^-3."""

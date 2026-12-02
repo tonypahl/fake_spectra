@@ -48,8 +48,9 @@ def interp_start(pos, vel, dens, hh, cofm, axis, start, direction, tau=False, ke
     nlos = cofm.shape[0]
     start = np.broadcast_to(np.asarray(start, dtype=np.float64), (nlos,)).copy()
     direction = np.broadcast_to(np.asarray(direction, dtype=np.int32), (nlos,)).copy()
+    front_length = np.broadcast_to(np.asarray(front_length, dtype=np.float64), (nlos,)).copy()
     return _Particle_Interpolate_Start(int(tau), NBINS, npad, kernel, BOX, VELFAC, ATIME, *LYA, TAUTAIL,
-                                       float(front_length), pos, vel, dens, temp, hh, axis, cofm, start, direction)
+                                       front_length, pos, vel, dens, temp, hh, axis, cofm, start, direction)
 
 def _cubic_kernel(q):
     """Cubic SPH kernel as in singleabs.h, support q < 1, normalised to unit volume integral."""
@@ -315,7 +316,7 @@ def test_lyc_tau_single_pixel():
     offsets = np.array([-10., u, 2000.])
     cols = np.array([0., ncol, 0.])
     wave = np.linspace(3000, 4000, 2001)
-    tau = lyc.lyc_tau(cols, offsets, z0, wave)
+    tau = lyc.lyc_tau(cols, offsets, z0, wave, "hubble")
     onepz = (1 + z0) * np.exp(-u / lyc.C_KMS)
     rest = wave / onepz
     np.testing.assert_allclose(tau[rest <= 912], ncol * 6.3e-18 * (rest[rest <= 912] / 912)**3, rtol=1e-12)
@@ -330,7 +331,7 @@ def test_lyc_tau_particle_vs_numpy():
         colv = interp_start(pos, [80., 0, 0], 1e15, 300., cofm, axis, 1000., d)
         offsets = (np.arange(colv.shape[1]) - NPAD + 0.5) * DVBIN
         wave = np.linspace(3300, 3700, 4001)
-        tau = lyc.lyc_tau(colv, offsets, 3.0, wave)
+        tau = lyc.lyc_tau(colv, offsets, 3.0, wave, "hubble")
         assert tau.shape == (1, wave.size)
         onepz = 4.0 * np.exp(-offsets / 299792.458)
         ref = _tau_lyc_numpy(colv[0], onepz, wave)
@@ -348,7 +349,8 @@ def test_offset_redshifts_cosmology():
         chi = quad(lambda x: 299792.458 / (100 * np.sqrt(om * (1 + x)**3 + 1 - om)), z, z0)[0] * 1e3
         np.testing.assert_allclose(chi, u / velfac, rtol=1e-6, atol=1e-3)
     #Without one, d ln(1+z) = -du/c.
-    np.testing.assert_allclose(lyc.offset_redshifts(offsets, z0), 4 * np.exp(-offsets / 299792.458) - 1, rtol=1e-14)
+    np.testing.assert_allclose(lyc.offset_redshifts(offsets, z0, "hubble"), 4 * np.exp(-offsets / 299792.458) - 1, rtol=1e-14)
+    assert lyc.offset_redshifts([], z0, {"velfac": velfac, "omega_m": om}).size == 0
 
 def test_cross_sections():
     wave = np.array([500., 800., 900., 911.7, 911.76, 912., 913.])
@@ -359,8 +361,8 @@ def test_cross_sections():
     np.testing.assert_allclose(ve[3], 6.3e-18, rtol=0.02)
     np.testing.assert_allclose(ve[2] / pl[2], 1, rtol=0.03)
     assert ve[0] / pl[0] > 1
-    tau_pl = lyc.lyc_tau([1e17], [0.], 3.0, [3000.], cross_section="powerlaw")
-    tau_ve = lyc.lyc_tau([1e17], [0.], 3.0, [3000.], cross_section="verner")
+    tau_pl = lyc.lyc_tau([1e17], [0.], 3.0, [3000.], "hubble", cross_section="powerlaw")
+    tau_ve = lyc.lyc_tau([1e17], [0.], 3.0, [3000.], "hubble", cross_section="verner")
     np.testing.assert_allclose(tau_ve / tau_pl, lyc.sigma_verner(750.) / lyc.sigma_powerlaw(750.), rtol=1e-12)
 
 # ---- The Spectra interface, on a small synthetic bigfile snapshot ----
@@ -413,7 +415,7 @@ def test_spectra_start_roundtrip(tmp_path):
     tau = spec.get_tau_start("H", 1, 1215)
     assert colv.shape == tau.shape == (6, spec.nbins + 2 * spec.npad)
     assert spec.npad == int(np.ceil(500. / spec.dvbin))
-    assert spec.front_length == spec.box
+    np.testing.assert_array_equal(spec.front_length, spec.box)
     assert np.all(colden.sum(1) > 0)
     np.testing.assert_allclose(colv.sum(1), colden.sum(1), rtol=2e-3)
     edges = spec.start_velocity_offsets(edges=True)
@@ -423,13 +425,24 @@ def test_spectra_start_roundtrip(tmp_path):
     spec2 = spectra.Spectra(17, base, None, None, savedir=base, savefile="spec.hdf5", quiet=True, res=None)
     np.testing.assert_array_equal(spec2.start, start)
     np.testing.assert_array_equal(spec2.direction, direction)
-    assert spec2.npad == spec.npad and spec2.front_length == spec.front_length
+    assert spec2.npad == spec.npad
+    np.testing.assert_array_equal(spec2.front_length, spec.front_length)
     np.testing.assert_array_equal(spec2.get_colden_vel("H", 1), colv)
     np.testing.assert_array_equal(spec2.get_tau_start("H", 1, 1215), tau)
     np.testing.assert_array_equal(spec2.get_col_density("H", 1), colden)
     spec3 = spectra.Spectra(17, base, None, None, savedir=base, savefile="spec.hdf5", quiet=True, res=None, sightlines=[1, 4])
     np.testing.assert_array_equal(spec3.start, start[[1, 4]])
     np.testing.assert_array_equal(spec3.get_colden_vel("H", 1), colv[[1, 4]])
+    np.testing.assert_array_equal(spec3.front_length, [spec.box, spec.box])
+    #Arguments which disagree with the savefile are refused.
+    with pytest.raises(ValueError):
+        spectra.Spectra(17, base, None, None, savedir=base, savefile="spec.hdf5", quiet=True, res=None, start=start + 1, direction=direction)
+    spectra.Spectra(17, base, None, None, savedir=base, savefile="spec.hdf5", quiet=True, res=None, start=start, direction=direction)
+    #lyc_cosmology's velfac is per kpc/h whatever the code length unit.
+    cosmo = spec.lyc_cosmology()
+    np.testing.assert_allclose(cosmo["velfac"], spec.Hz / (1 + spec.red) / 1e3 / spec.hubble, rtol=1e-6)
+    wave = np.linspace(3200, 3700, 50)
+    np.testing.assert_allclose(spec2.get_lyc_tau(wave), lyc.lyc_tau(colv, spec.start_velocity_offsets(), spec.red, wave, cosmo), rtol=1e-12)
 
 def test_spectra_without_start(tmp_path):
     """No start: nothing new in the savefile, and the start getters refuse."""
@@ -497,3 +510,99 @@ def test_lyc_tigm_crosscheck(mini_spectra):
     tau = lyc.lyc_tau(colv[i], offsets, zref, waves * (1 + zref), cosmology=cosmo)
     assert ref.max() > 1e-3
     np.testing.assert_allclose(tau, ref, rtol=1e-10, atol=1e-12 * ref.max())
+
+
+def test_pixel_placement_independent():
+    """Per-pixel N_v against an independent sampling of each tophat kernel: cut at
+    xi = d (x - s) mod box < front_length, then binned at u = velfac xi + d v. Particles straddle
+    the start and the far end; both directions, a full and a short front."""
+    rng = np.random.default_rng(21)
+    n = 40
+    s = 3000.
+    x = np.concatenate([s + rng.uniform(-300, 300, n // 2), rng.uniform(0, BOX, n // 2)])
+    b = rng.uniform(0, 100, n)
+    pos = np.column_stack([x, 500. + b, np.full(n, 500.)])
+    hh = rng.uniform(150, 400, n)
+    vel = np.column_stack([rng.normal(0, 300, n), np.zeros(n), np.zeros(n)])
+    dens = rng.uniform(1, 2, n)
+    cofm, axis = [[0., 500., 500.]], 1
+    nsamp = 200000
+    for d in (1, -1):
+        for ell in (BOX, 0.3 * BOX):
+            colv = interp_start(pos, vel, dens, hh, cofm, axis, s, d, kernel=0, front_length=ell)[0]
+            ref = np.zeros_like(colv)
+            for i in range(n):
+                zr = np.sqrt(hh[i]**2 - b[i]**2)
+                z = -zr + (np.arange(nsamp) + 0.5) * (2 * zr / nsamp)
+                xi = np.mod(d * (x[i] + z - s), BOX)
+                keep = xi < ell
+                u = VELFAC * xi[keep] + d * vel[i, 0]
+                k = np.floor(u / DVBIN).astype(int) + NPAD
+                ok = (k >= 0) & (k < ref.size)
+                ref += np.bincount(k[ok], minlength=ref.size) * dens[i] * 3 / 4 / np.pi * (2 * zr / nsamp)
+            assert ref[:NPAD].sum() > 0 and ref[NPAD + NBINS // 2:].sum() > 0
+            np.testing.assert_allclose(colv, ref, rtol=1e-3, atol=1e-4 * ref.max())
+
+def test_per_sightline_front_length():
+    """front_length is per sightline: two copies of a line with different lengths."""
+    pos, vel, dens, hh, _, cofm, axis, start, direction = _random_particles(seed=9)
+    ell = np.where(np.arange(len(axis)) % 2 == 0, 0.25 * BOX, 0.8 * BOX)
+    both = interp_start(pos, vel, dens, hh, cofm, axis, start, direction, front_length=ell)
+    for value in (0.25 * BOX, 0.8 * BOX):
+        one = interp_start(pos, vel, dens, hh, cofm, axis, start, direction, front_length=value)
+        rows = ell == value
+        np.testing.assert_array_equal(both[rows], one[rows])
+
+@pytest.mark.parametrize("d", [1, -1])
+def test_tau_far_end(d):
+    """With a full box in front, a particle straddling the start puts the rest of its line at the far end,
+    centred one box from it."""
+    h, s = 300., 5000.
+    cofm, axis = [[0., 500., 500.]], 1
+    pos = [[s + d * 0.25 * h, 500., 500.]]
+    tau = interp_start(pos, 0., 1e11, h, cofm, axis, s, d, tau=True)[0]
+    near = tau[:NPAD + NBINS // 2]
+    far = tau[NPAD + NBINS // 2:]
+    assert near.sum() > 0 and far.sum() > 0
+    #The particle centre is at xi = 0.25 h near the start and xi = box + 0.25 h at the far end.
+    kfar = NPAD + int(np.floor(VELFAC * (BOX + 0.25 * h) / DVBIN))
+    knear = NPAD + int(np.floor(VELFAC * 0.25 * h / DVBIN))
+    assert np.argmax(tau) == knear
+    assert NPAD + NBINS // 2 + np.argmax(far) == kfar
+    frac = _kernel_column(-0.25 * h, h, 0., h) / _kernel_column(-h, h, 0., h)
+    np.testing.assert_allclose(near.sum() / (near.sum() + far.sum()), frac, rtol=3e-3)
+
+@pytest.mark.parametrize("d", [1, -1])
+def test_tau_start_voronoi(d):
+    """tau from the start with the Voronoi kernel is the upstream tau read from the start, away from the ends.
+    Voronoi cells fill the whole line, so the end cells straddle the start: there upstream wraps them."""
+    rng = np.random.default_rng(6)
+    n = 300
+    pos = np.column_stack([rng.uniform(3500, 6500, n), 500 + rng.normal(0, 40, n), 500 + rng.normal(0, 40, n)])
+    vel = np.column_stack([rng.normal(0, 30, n), np.zeros(n), np.zeros(n)])
+    hh = rng.uniform(100, 200, n)
+    cofm, axis = [[0., 500., 500.]], 1
+    dens = np.full(n, 1e10)
+    tau = interp(pos, vel, dens, hh, cofm, axis, tau=True, kernel=2)[0]
+    taus = interp_start(pos, vel, dens, hh, cofm, axis, 0., d, tau=True, kernel=2)[0]
+    ref = tau if d == 1 else tau[::-1]
+    mid = slice(45, 65)
+    assert ref[mid].min() > 0.01
+    np.testing.assert_allclose(taus[NPAD:NPAD + NBINS][mid], ref[mid], rtol=1e-9, atol=n * 5 * TAUTAIL)
+
+def test_verner_hydrogenic():
+    """The Verner et al. (1996) fit against the exact hydrogenic cross section, 13.6 eV to 1 keV."""
+    nu = np.geomspace(1.0001, 1000. / 13.598, 200)
+    eps = np.sqrt(nu - 1)
+    exact = 6.304e-18 * nu**-4 * np.exp(4 - 4 * np.arctan(eps) / eps) / (1 - np.exp(-2 * np.pi / eps))
+    np.testing.assert_allclose(lyc.sigma_verner(911.753 / nu), exact, rtol=1e-2)
+
+def test_offset_redshifts_match_lyc_tigm_grid():
+    """offset_redshifts with the spectra's cosmology reproduces lyc_tigm's stitched redshift grid."""
+    utils = pytest.importorskip("lyc_tigm.priya.utils")
+    from astropy.cosmology import FlatLambdaCDM
+    h, om, z0, box_mpch, npx = 0.7, 0.3, 3.0, 120., 60
+    zs, _ = utils.init_z_lambda_array(z0, box_mpch, FlatLambdaCDM(H0=100 * h, Om0=om), npx, wmin=None)
+    velfac = 100 * np.sqrt(om * (1 + z0)**3 + 1 - om) / (1 + z0) / 1e3
+    dx = box_mpch * 1e3 / npx
+    np.testing.assert_allclose(lyc.offset_redshifts(np.arange(npx) * dx * velfac, z0, {"velfac": velfac, "omega_m": om}), zs, atol=1e-6)

@@ -6,11 +6,15 @@ N_v(u) (Spectra.get_colden_vel): gas at redshift z_u absorbs every observed wave
 lambda_obs / (1 + z_u) below the Lyman edge, with tau = N_v sigma(lambda_obs / (1 + z_u)).
 
 Velocity offsets u (km/s) are measured from the start of the sightline towards the observer
-(Spectra.start_velocity_offsets). Gas at offset u has a lower redshift than the start:
-  - by default 1 + z_u = (1 + z_start) exp(-u/c), which integrates d ln(1+z) = -du/c;
-  - with a cosmology (Spectra.lyc_cosmology), u is turned back into comoving distance with the
-    spectra's velfac and z_u is the redshift at that comoving distance in front of the start,
-    the mapping lyc_tigm uses to stitch boxes.
+(Spectra.start_velocity_offsets). fake_spectra makes them with one velfac, a H(z_start) dchi,
+over the whole box, so the redshift of gas at offset u comes from turning u back into comoving
+distance in front of the start (cosmology = Spectra.lyc_cosmology()), the mapping lyc_tigm uses
+to stitch boxes. cosmology="hubble" instead uses 1 + z_u = (1 + z_start) exp(-u/c), which
+treats H as constant: across a 120 Mpc/h box at z = 3 it is off by dz = 0.0016.
+
+The source: offsets are from the Hubble velocity of the start point. A source with peculiar
+velocity v_s along the sightline's +axis sits at u_s = direction * v_s; to use source rest-frame
+wavelengths, pass wave_obs = wave_rest * (1 + z_start) * exp(-u_s / c).
 """
 
 import numpy as np
@@ -45,17 +49,21 @@ def sigma_verner(wave_rest, lambda_edge=911.753):
 
 CROSS_SECTIONS = {"powerlaw": sigma_powerlaw, "verner": sigma_verner}
 
-def offset_redshifts(offsets, z_start, cosmology=None):
+def offset_redshifts(offsets, z_start, cosmology):
     """Redshift of gas at velocity offsets (km/s) towards the observer from a start at z_start.
 
-    cosmology: None for 1 + z = (1 + z_start) exp(-u/c). Otherwise a dict with keys
+    cosmology: "hubble" for 1 + z = (1 + z_start) exp(-u/c). Otherwise a dict with keys
     velfac (km/s per comoving kpc/h), omega_m and optionally omega_l (default 1 - omega_m):
     u / velfac is the comoving distance (kpc/h) in front of the start, and z is found from the
     LCDM comoving distance with H(z) = 100 h sqrt(omega_m (1+z)^3 + omega_l), the H(z)
     fake_spectra uses for velfac."""
     offsets = np.asarray(offsets, dtype=np.float64)
-    if cosmology is None:
+    if isinstance(cosmology, str):
+        if cosmology != "hubble":
+            raise ValueError("cosmology must be a dict or 'hubble'")
         return (1 + z_start) * np.exp(-offsets / C_KMS) - 1
+    if offsets.size == 0:
+        return np.empty_like(offsets)
     velfac = cosmology["velfac"]
     omega_m = cosmology["omega_m"]
     omega_l = cosmology.get("omega_l", 1 - omega_m)
@@ -73,7 +81,7 @@ def offset_redshifts(offsets, z_start, cosmology=None):
     zofchi = interpolate.interp1d(chi, zgrid, kind="cubic")
     return zofchi(-dist)
 
-def lyc_tau(colden_vel, offsets, z_start, wave_obs, cross_section="powerlaw", cosmology=None, chunk=2048, **sigma_args):
+def lyc_tau(colden_vel, offsets, z_start, wave_obs, cosmology, cross_section="powerlaw", chunk=2048, **sigma_args):
     """Lyman continuum optical depth of gas with H I columns colden_vel (cm^-2) in velocity pixels
     centred on offsets (km/s, towards the observer from a start at redshift z_start), at observed
     wavelengths wave_obs (Angstrom).
@@ -82,7 +90,7 @@ def lyc_tau(colden_vel, offsets, z_start, wave_obs, cross_section="powerlaw", co
     offsets: (npix,), e.g. Spectra.start_velocity_offsets().
     cross_section: "powerlaw" (sigma_powerlaw, as lyc_tigm.absorb) or "verner" (sigma_verner),
         or a function of rest wavelength in Angstrom returning cm^2.
-    cosmology: see offset_redshifts.
+    cosmology: Spectra.lyc_cosmology(), or "hubble"; see offset_redshifts.
     sigma_args: passed to the cross section function (e.g. lambda_edge, sigma0).
     Returns tau with shape (nwave,) or (nlos, nwave)."""
     colden_vel = np.asarray(colden_vel, dtype=np.float64)

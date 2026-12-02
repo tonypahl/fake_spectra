@@ -6,7 +6,7 @@
 /* Speed of light in cm/s, as in absorption.cpp */
 #define  LIGHT      2.99792458e10
 
-StartInterp::StartInterp(const int nbins_i, const int npad_i, const double lambda, const double gamma, const double fosc, const double amumass, const double boxsize, const double velfac_i, const double atime_i, const double cofm[], const int axis[], const int NumLos, const int kernel_i, const double tautail_i, const double start_i[], const int direction_i[], const double front_length_i):
+StartInterp::StartInterp(const int nbins_i, const int npad_i, const double lambda, const double gamma, const double fosc, const double amumass, const double boxsize, const double velfac_i, const double atime_i, const double cofm[], const int axis[], const int NumLos, const int kernel_i, const double tautail_i, const double start_i[], const int direction_i[], const double front_length_i[]):
     LineAbsorption(lambda, gamma, fosc, amumass, velfac_i, boxsize, atime_i, kernel_i, tautail_i),
     nbins(nbins_i), npad(npad_i), box(boxsize),
     dvbin(boxsize*velfac_i/nbins_i),
@@ -66,7 +66,7 @@ void StartInterp::add_colden_vel_particle(double * colden, const int iline, cons
         const double c = xi + m * box;
         /* In-front part of the kernel, as distance from the particle centre along xi. */
         const double zlo = std::max(-zrange, -c);
-        const double zhi = std::min(zrange, front_length - c);
+        const double zhi = std::min(zrange, front_length[iline] - c);
         if(zlo >= zhi)
             continue;
         const int klo = std::max((int) floor((velfac * (c + zlo) + dv) / dvbin) + npad, 0);
@@ -105,7 +105,7 @@ void StartInterp::add_tau_start_particle(double * tau, const int iline, const do
     {
         const double c = xi + m * box;
         const double zlo = std::max(-zrange, -c);
-        const double zhi = std::min(zrange, front_length - c);
+        const double zhi = std::min(zrange, front_length[iline] - c);
         if(zlo >= zhi)
             continue;
         /* Fraction of the kernel column in front. */

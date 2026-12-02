@@ -38,11 +38,13 @@ run towards increasing coordinate.
 
 For sightline i along box axis `axis[i]`:
 
-- `start[i]`: comoving kpc/h, a coordinate along that axis (any real number; it is wrapped).
+- `start[i]`: a coordinate along that axis in comoving code length units, like `cofm`
+  (kpc/h for the default units; any real number, it is wrapped). It is a **real-space**
+  position: not a redshift-space coordinate or voxel.
 - `direction[i]`: +1 if the observer lies towards increasing coordinate, −1 if towards
   decreasing coordinate.
 - In-front coordinate of a point at coordinate x: **ξ = direction·(x − start) mod L**,
-  L the box. Gas counts if 0 ≤ ξ < `front_length` (default L).
+  L the box. Gas counts if 0 ≤ ξ < `front_length[i]` (one value per sightline; default L).
 - Velocity offset of a gas element at ξ with peculiar velocity v (along +axis):
   **u = velfac·ξ + direction·v** (km/s). u > 0 is towards the observer, i.e. lower
   redshift than the start.
@@ -66,14 +68,16 @@ For sightline i along box axis `axis[i]`:
   that moves towards the source. That gas sees the source's photons blueshifted and absorbs
   them; dropping it would lose real opacity. In the mini PIG snapshot (the most massive FOF
   groups at z = 3) 0.7% of the H I-weighted gas has |v| > 1000 km/s and 0.01% > 2000 km/s,
-  hence the default `lyc_pad = 2000` km/s.
+  hence the default `lyc_pad = 2000` km/s. Gas beyond the pads is dropped; a warning is raised
+  if any particle's line-of-sight velocity exceeds the pad.
 - **Periodicity of the front interval.** With the default `front_length = L` the interval
   holds every point of the box exactly once. Gas just behind the start is not removed: it
   appears at the far end, ξ ≈ L, i.e. one box in front, as the periodic image it is. This is
-  what lyc_tigm's `first_tile` does today when it wraps a tile round the box. A particle
-  straddling the start is split between the two ends by its kernel fraction. Use
-  `front_length < L` to stop earlier (e.g. lyc_tigm's `n_first·dx` for `nearest` starts,
-  where the line re-enters the ISM sphere after wrapping).
+  what lyc_tigm's `first_tile` does today for `transverse` starts. A particle straddling the
+  start is split between the two ends by its kernel fraction. **For a start on a line that
+  passes through the source's ISM this is wrong**: the ISM and CGM behind the start would come
+  back as a replica absorber one box away. Set that sightline's `front_length` to stop before
+  the line re-enters the sphere (lyc_tigm's `n_first·dx` for `nearest` starts).
 - **Offset origin.** u is measured from the Hubble velocity of the start point. A galaxy
   source with its own peculiar velocity v_g (along +axis) is at u_src = direction·v_g on this
   grid; its observed redshift is (1+z_start)·exp(−u_src/c). The gas redshifts do not depend
@@ -91,10 +95,17 @@ For sightline i along box axis `axis[i]`:
   begins at pixel `(n − r) mod n` and runs up, i.e. `start = ((n − r) mod n)·dx`,
   `direction = +1`.
 - Redshift of a pixel: lyc_tigm's `init_z_lambda_array` steps comoving distance from the
-  source. `lyc.offset_redshifts(u, z_start, cosmology=spec.lyc_cosmology())` does the same
-  (u/velfac is the comoving distance in front of the start). Without the cosmology it uses
-  1+z = (1+z_start)·exp(−u/c); the two differ by Δz ≈ 0.0016 (~125 km/s) across a
-  120 Mpc/h box at z = 3, and the linear expansion would be off by 0.0055.
+  source. fake_spectra's offsets use one velfac = a·H(z_snap) across the box, so they must be
+  turned back into comoving distance: `lyc.offset_redshifts(u, z_start, spec.lyc_cosmology())`
+  does this and reproduces `init_z_lambda_array` to 10⁻⁷ (test
+  `test_offset_redshifts_match_lyc_tigm_grid`). The cosmology argument is required;
+  `"hubble"` opts into 1+z = (1+z_start)·exp(−u/c), which treats H as constant and is off by
+  Δz ≈ 0.0016 (~120 km/s) at the far end of a 120 Mpc/h box at z = 3 (a linear expansion
+  would be off by 0.0055).
+- **Half a pixel.** `start_velocity_offsets()` gives pixel *centres*, (j + 0.5)·dvbin from
+  the start, while `init_z_lambda_array` puts stitched pixel i at i·dx. Take pixel redshifts
+  from `offset_redshifts(start_velocity_offsets(), …)`, not from `init_z_lambda_array`, or
+  every absorber is shifted by half a pixel.
 
 ## 3. Approximations
 
@@ -115,7 +126,9 @@ For sightline i along box axis `axis[i]`:
    (exactly for the tophat and Voronoi kernels, and pixel by pixel when the partitions
    coincide). Both carry this size of error relative to the exact integral.
 4. **Redshift of an offset.** The peculiar part of u is converted to redshift as if it were
-   Hubble flow; the error is of order v_pec·(dH/dz)/H, negligible.
+   Hubble flow; the error is of order v_pec·(dH/dz)/H, negligible. `offset_redshifts` computes
+   H(z) for flat ΛCDM from Ω_m, Ω_Λ; a `Spectra` built with `use_external_Hz` has a velfac that
+   need not match it at z_start.
 5. **Cross section.** Default σ = 6.3×10⁻¹⁸ cm² (λ/912 Å)³ for λ ≤ 912 Å, exactly as
    `lyc_tigm.absorb.absorber_taus` uses (cutoff inclusive at 912.0 Å; the true edge is
    911.753 Å, a 0.03% difference, settable as `lambda_edge`). Optional Verner et al. (1996)
@@ -160,28 +173,34 @@ existing result is bitwise identical to master. `direction` is required with `st
 - `get_colden_vel(elem, ion)`: N_v, atoms cm⁻² per pixel, shape (NumLos, nbins + 2 npad).
 - `get_tau_start(elem, ion, line)`: line τ from gas in front of the start, same grid.
 - `start_velocity_offsets(edges=False)`: the grid.
-- `lyc_cosmology()`: the `cosmology` argument for `lyc.py` (velfac, Ω_m, Ω_Λ).
+- `lyc_cosmology()`: the `cosmology` argument for `lyc.py` (velfac in km/s per comoving
+  kpc/h whatever the code length unit, Ω_m, Ω_Λ).
+- `get_lyc_tau(wave_obs, z_start=None, cross_section="powerlaw")`: `lyc.lyc_tau` on
+  `get_colden_vel("H", 1)` with that cosmology; z_start defaults to the snapshot redshift.
+- Reloading a savefile with start points refuses `start`, `direction`, `front_length` or
+  `lyc_pad` arguments that differ from the stored ones.
 - `compute_spectra(..., from_start=False)` and `_interpolate_single_file(..., from_start=False)`
   gained a keyword; `_do_start_interpolation_work` calls the C function. Segments, the
   Voronoi read-everything-first path, and the MPI `Allreduce` are shared with upstream.
 
 **`fake_spectra/lyc.py`.**
 
-- `lyc_tau(colden_vel, offsets, z_start, wave_obs, cross_section="powerlaw", cosmology=None)`:
+- `lyc_tau(colden_vel, offsets, z_start, wave_obs, cosmology, cross_section="powerlaw")`:
   τ_LyC(λ_obs) = Σ_pixels N·σ(λ_obs/(1+z_u)), for one sightline or many (a matrix product,
   chunked over wavelength).
-- `offset_redshifts(offsets, z_start, cosmology=None)`: z_u, exact (exp(−u/c), or the
-  comoving-distance mapping).
+- `offset_redshifts(offsets, z_start, cosmology)`: z_u from the comoving-distance mapping
+  (or `"hubble"`: exp(−u/c)).
 - `sigma_powerlaw`, `sigma_verner`: the cross sections.
 
 ### HDF5 savefile additions (only when `start` is set)
 
 ```
-spectra/start                (NumLos,) float64, comoving kpc/h
+spectra/start                (NumLos,) float64, comoving code length units (kpc/h)
 spectra/direction            (NumLos,) int32, +1/-1
+spectra/front_length         (NumLos,) float64, code length units
 colden_vel/<elem>/<ion>      (NumLos, nbins + 2 npad), atoms cm^-2 per pixel
 tau_start/<elem>/<ion>/<line>
-  attrs on colden_vel and tau_start: npad, dvbin [km/s], front_length [kpc/h]
+  attrs on colden_vel and tau_start: npad, dvbin [km/s]
 ```
 
 `load_savefile` reads them back (lazily, and restricted to `sightlines=`).
@@ -206,6 +225,9 @@ written by the test, plus the mini PIG snapshot if present.
 | `test_offset_redshifts_cosmology` | the comoving-distance mapping against `scipy.integrate.quad` |
 | `test_cross_sections` | power law and Verner values and edges |
 | `test_spectra_start_roundtrip`, `test_spectra_without_start` | Spectra API, save/reload, `sightlines=` subset; nothing new saved with `start=None` |
+| `test_pixel_placement_independent` | per-pixel N_v against an independent sampling of each tophat kernel (cut, wrap, velocity shift), straddling both ends, both directions, full and short fronts |
+| `test_per_sightline_front_length`, `test_tau_far_end`, `test_tau_start_voronoi` | per-sightline lengths; a straddler's far-end line sits one box away; Voronoi τ |
+| `test_verner_hydrogenic`, `test_offset_redshifts_match_lyc_tigm_grid` | Verner fit against the exact hydrogenic cross section (1%); redshifts against lyc_tigm's `init_z_lambda_array` |
 | `test_upstream_bitwise_unchanged` | upstream C interpolation bitwise equal to master's saved output |
 | `test_mini_snapshot_conservation`, `test_lyc_tigm_crosscheck` | mini PIG snapshot end to end; LyC τ against `lyc_tigm.absorb.absorber_taus` fed the same pixels as absorbers (agree to 10⁻¹⁰) |
 
@@ -213,7 +235,7 @@ written by the test, plus the mini PIG snapshot if present.
 
 1. **Compute per start.** For galaxy sightlines, run `Spectra` (e.g. a `GriddedSpectra` or
    plain `Spectra` with the start-voxel lines' `cofm`/`axis`) with `start` and `direction`
-   from `start_voxels` (§2), and save `colden_vel/H/1`, and `tau_start/H/1/<line>` for the
+   from `start_voxels` (§2) and a per-sightline `front_length` (§2), and save `colden_vel/H/1`, and `tau_start/H/1/<line>` for the
    Lyman lines needed. For random sightlines, **choose the random start before running
    fake_spectra** (direction +1), rather than rolling a periodic array afterwards: N_v is on
    an unwrapped grid and cannot be rolled. A pool of (line, random start) N_v arrays can
@@ -263,5 +285,10 @@ Caveats:
   `Allreduce` as upstream, but no MPI run was made.
 - **Lines from a start for straddling particles** are an approximation (§3.1).
 - **lyc_tigm integration** (§5) is described, not implemented.
-- **Pad size.** 2000 km/s by default; the warning fires on any particle faster than that,
-  not only on particles near the sightlines.
+- **Pad size.** 2000 km/s by default; the warning fires on any particle whose line-of-sight
+  velocity exceeds it, not only on particles near the sightlines.
+- **Upstream Voronoi quirk, inherited.** `SingleAbsorber` (singleabs.h:92) gives no τ to a
+  Voronoi cell whose segment starts exactly at coordinate 0 (`vdr2 > 0` test); `tau_start` uses
+  the same absorber. Not changed (upstream behaviour).
+- `get_colden_vel` reads the temperature it does not need (the reading code loads it whenever
+  velocities are read): extra I/O only.
