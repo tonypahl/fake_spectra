@@ -116,6 +116,26 @@ def test_zero_velocity_matches_colden(kernel):
             ref = col[i, (m[i] + k) % NBINS] if d == 1 else col[i, (m[i] - 1 - k) % NBINS]
             np.testing.assert_allclose(colv[i, NPAD:NPAD + NBINS], ref, rtol=1e-10, atol=1e-10 * ref.max())
 
+def test_voronoi_kernel():
+    """The Voronoi mesh kernel: zero velocity gives colden read from the start; velocities keep the column."""
+    rng = np.random.default_rng(4)
+    n = 600
+    pos = np.column_stack([rng.uniform(0, BOX, n), 500 + rng.normal(0, 60, n), 500 + rng.normal(0, 60, n)])
+    hh = rng.uniform(100, 300, n)
+    dens = np.exp(rng.normal(25, 1, n))
+    cofm, axis = [[0., 500., 500.], [0., 480., 530.]], 1
+    col = interp(pos, 0., dens, hh, cofm, axis, kernel=2)
+    m = np.array([0, 30])
+    k = np.arange(NBINS)
+    for d in (1, -1):
+        colv = interp_start(pos, 0., dens, hh, cofm, axis, m * BOX / NBINS, d, kernel=2)
+        for i in range(2):
+            ref = col[i, (m[i] + k) % NBINS] if d == 1 else col[i, (m[i] - 1 - k) % NBINS]
+            np.testing.assert_allclose(colv[i, NPAD:NPAD + NBINS], ref, rtol=1e-10, atol=1e-10 * ref.max())
+        vel = np.column_stack([rng.normal(0, 100, n), np.zeros(n), np.zeros(n)])
+        colv = interp_start(pos, vel, dens, hh, cofm, axis, m * BOX / NBINS + 37., d, kernel=2)
+        np.testing.assert_allclose(colv.sum(1), col.sum(1), rtol=1e-10)
+
 def test_velocity_shift():
     """A peculiar velocity moves the column by v along +axis, which is -v along direction -1."""
     x = 4000.
