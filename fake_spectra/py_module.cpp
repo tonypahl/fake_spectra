@@ -1,6 +1,7 @@
 #include <Python.h>
 #include "numpy/arrayobject.h"
 #include "part_int.h"
+#include "start_int.h"
 
 /*Wraps the flux_extractor into a python module called spectra_priv. Don't call this directly, call the python wrapper.*/
 
@@ -205,10 +206,117 @@ extern "C" PyObject * Py_Particle_Interpolation(PyObject *self, PyObject *args)
     return for_return;
 }
 
+/*****************************************************************************/
+/*Interface for interpolation onto sightlines with a start point and a direction*/
+extern "C" PyObject * Py_Particle_Interpolation_Start(PyObject *self, PyObject *args)
+{
+    int nbins, npad, NumLos, compute_tau, kernel;
+    long long Npart;
+    double box100, velfac, lambda, gamma, fosc, amumass, atime, tautail, front_length;
+    PyArrayObject *pos, *vel, *dens, *temp, *h;
+    PyArrayObject *cofm, *axis, *start, *direction;
+
+    if(!PyArg_ParseTuple(args, "iiiidddddddddO!O!O!O!O!O!O!O!O!", &compute_tau, &nbins, &npad, &kernel, &box100, &velfac, &atime, &lambda, &gamma, &fosc, &amumass, &tautail, &front_length, &PyArray_Type, &pos, &PyArray_Type, &vel, &PyArray_Type, &dens, &PyArray_Type, &temp, &PyArray_Type, &h, &PyArray_Type, &axis, &PyArray_Type, &cofm, &PyArray_Type, &start, &PyArray_Type, &direction) )
+    {
+      PyErr_SetString(PyExc_AttributeError, "Incorrect arguments: use compute_tau, nbins, npad, kernel, boxsize, velfac, atime, lambda, gamma, fosc, species mass (amu), min. tau, front length, pos, vel, dens, temp, h, axis, cofm, start, direction\n");
+      return NULL;
+    }
+    if(check_type(pos, NPY_DOUBLE) || check_type(vel, NPY_DOUBLE) || check_type(dens, NPY_DOUBLE) || check_type(temp, NPY_DOUBLE) || check_type(h, NPY_DOUBLE) || check_type(cofm, NPY_DOUBLE) || check_type(start, NPY_DOUBLE)){
+       PyErr_SetString(PyExc_TypeError, "Particle data, cofm and start must have 64-bit float type\n");
+       return NULL;
+    }
+    if(check_type(axis, NPY_INT32) || check_type(direction, NPY_INT32)){
+      PyErr_SetString(PyExc_TypeError, "Axis and direction must be 32-bit integers\n");
+      return NULL;
+    }
+    if(PyArray_NDIM(pos) != 2 || PyArray_DIM(pos,1) != 3 || PyArray_NDIM(vel) != 2 || PyArray_DIM(vel,1) != 3)
+    {
+      PyErr_SetString(PyExc_ValueError, "pos and vel must have dimensions (npart,3)\n");
+      return NULL;
+    }
+    if(PyArray_NDIM(cofm) != 2 || PyArray_DIM(cofm,1) != 3)
+    {
+      PyErr_SetString(PyExc_ValueError, "cofm must have dimensions (np.size(axis),3) \n");
+      return NULL;
+    }
+    if(PyArray_NDIM(dens) != 1 || PyArray_NDIM(h) != 1 || PyArray_NDIM(axis) != 1 || PyArray_NDIM(start) != 1 || PyArray_NDIM(direction) != 1)
+    {
+      PyErr_SetString(PyExc_ValueError, "dens, h, axis, start and direction must be one-dimensional\n");
+      return NULL;
+    }
+    NumLos = PyArray_DIM(cofm,0);
+    Npart = PyArray_DIM(pos,0);
+    if(Npart != PyArray_DIM(dens,0) || Npart != PyArray_DIM(h,0) || Npart != PyArray_DIM(vel,0))
+    {
+      PyErr_SetString(PyExc_ValueError, "dens, pos, vel and h must have the same length\n");
+      return NULL;
+    }
+    if(compute_tau && (PyArray_NDIM(temp) != 1 || PyArray_DIM(temp,0) != Npart))
+    {
+      PyErr_SetString(PyExc_ValueError, "temp must be the same length as pos to compute tau\n");
+      return NULL;
+    }
+    if(NumLos != PyArray_DIM(axis,0) || NumLos != PyArray_DIM(start,0) || NumLos != PyArray_DIM(direction,0))
+    {
+      PyErr_SetString(PyExc_ValueError, "axis, start and direction must have one entry per row of cofm\n");
+      return NULL;
+    }
+    if(nbins < 1 || npad < 0 || !(front_length > 0) || front_length > box100)
+    {
+      PyErr_SetString(PyExc_ValueError, "Need nbins > 0, npad >= 0 and 0 < front_length <= boxsize\n");
+      return NULL;
+    }
+
+    ContiguousArray pos_c(pos), vel_c(vel), dens_c(dens), h_c(h), cofm_c(cofm), axis_c(axis), start_c(start), dir_c(direction);
+    if( !pos_c.valid() || !vel_c.valid() || !dens_c.valid() || !h_c.valid() || !cofm_c.valid() || !axis_c.valid() || !start_c.valid() || !dir_c.valid() ){
+        PyErr_SetString(PyExc_MemoryError, "Getting contiguous copies of input arrays failed\n");
+        return NULL;
+    }
+    int32_t * Axis =(int32_t *) axis_c.data();
+    int32_t * Dir =(int32_t *) dir_c.data();
+    for(int i = 0; i < NumLos; i++){
+        if(Axis[i] < 1 || Axis[i] > 3){
+            PyErr_SetString(PyExc_ValueError, "axis must be 1, 2 or 3\n");
+            return NULL;
+        }
+        if(Dir[i] != 1 && Dir[i] != -1){
+            PyErr_SetString(PyExc_ValueError, "direction must be +1 or -1\n");
+            return NULL;
+        }
+    }
+    StartInterp sint(nbins, npad, lambda, gamma, fosc, amumass, box100, velfac, atime, (double *) cofm_c.data(), Axis, NumLos, kernel, tautail, (double *) start_c.data(), Dir, front_length);
+
+    npy_intp size[2] = {NumLos, sint.nout()};
+    PyArrayObject * out = (PyArrayObject *) PyArray_SimpleNew(2, size, NPY_DOUBLE);
+    if ( !out ){
+      PyErr_SetString(PyExc_MemoryError, "Could not allocate memory for output\n");
+      return NULL;
+    }
+    PyArray_FILLWBYTE(out, 0);
+    double * result = (double *) PyArray_DATA(out);
+    if(compute_tau){
+        ContiguousArray temp_c(temp);
+        if( !temp_c.valid() ){
+          Py_DECREF(out);
+          PyErr_SetString(PyExc_MemoryError, "Getting contiguous copy of temp failed\n");
+          return NULL;
+        }
+        sint.compute_tau(result, (double *) pos_c.data(), (double *) vel_c.data(), (double *) dens_c.data(), (double *) temp_c.data(), (double *) h_c.data(), Npart);
+    }
+    else
+        sint.compute_colden_vel(result, (double *) pos_c.data(), (double *) vel_c.data(), (double *) dens_c.data(), (double *) h_c.data(), Npart);
+    return (PyObject *) out;
+}
+
 static PyMethodDef spectrae[] = {
   {"_Particle_Interpolate", Py_Particle_Interpolation, METH_VARARGS,
    "Find absorption or column density by interpolating particles. "
    "    Arguments: compute_tau nbins, boxsize, velfac, atime, lambda, gamma, fosc, species mass (amu), pos, vel, dens, temp, h, axis, cofm"
+   "    "},
+  {"_Particle_Interpolate_Start", Py_Particle_Interpolation_Start, METH_VARARGS,
+   "Find absorption or velocity-space column density from gas in front of a start point on each sightline. "
+   "    Arguments: compute_tau, nbins, npad, kernel, boxsize, velfac, atime, lambda, gamma, fosc, species mass (amu), min. tau, front length, pos, vel, dens, temp, h, axis, cofm, start, direction"
+   "    Returns (NumLos, nbins + 2 npad): pixel k covers velocity offsets [k - npad, k - npad + 1) * box*velfac/nbins along direction."
    "    "},
   {NULL, NULL, 0, NULL},
 };

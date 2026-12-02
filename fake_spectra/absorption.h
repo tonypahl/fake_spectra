@@ -48,7 +48,7 @@ class LineAbsorption
         void add_colden_particle(double * colden, const int nbins, const double dr2, const double dens, const double ppos, const double smooth);
         void add_tau_particle(double * tau, const int nbins, const double dr2, const double dens, const double ppos, const double pvel, const double temp, const double smooth);
 
-    private:
+    protected:
         /* Threshold of tau below which we stop computing profiles.
          * Note that because this is for each particle, it should be fairly small.*/
         const double tautail;

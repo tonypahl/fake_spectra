@@ -78,6 +78,7 @@ cmodule = [
              "fake_spectra/index_table.cpp",
              "fake_spectra/Faddeeva.cpp",
              "fake_spectra/part_int.cpp",
+             "fake_spectra/start_int.cpp",
             ],
             depends = [
                 "fake_spectra/Faddeeva.h",
@@ -85,6 +86,7 @@ cmodule = [
                 "fake_spectra/fastvoigt.h",
                 "fake_spectra/index_table.h",
                 "fake_spectra/part_int.h",
+                "fake_spectra/start_int.h",
                 "fake_spectra/singleabs.h",]
             ,
             extra_compile_args=extra_compile_args,
