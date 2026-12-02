@@ -272,3 +272,208 @@ def test_upstream_bitwise_unchanged():
     for kernel in (0, 1, 3):
         for get_tau in (0, 1):
             assert np.array_equal(make_ref.run(d, kernel, get_tau), ref[f"k{kernel}_tau{get_tau}"])
+
+# ---- 4. The LyC optical depth ----
+
+from fake_spectra import lyc
+
+def _tau_lyc_numpy(cols, onepz, wave_obs, sigma0=6.3e-18, edge=912.):
+    """Independent LyC tau: sort absorbers by the observed wavelength of their edge and accumulate
+    N/(1+z)^3 bluewards, as lyc_tigm.absorb does."""
+    edge_obs = edge * onepz
+    order = np.argsort(edge_obs)
+    weights = (cols / onepz**3)[order]
+    tail = np.cumsum(weights[::-1])[::-1]          #sum over absorbers whose edge is at or above index
+    first = np.searchsorted(edge_obs[order], wave_obs, side="left")
+    acc = np.where(first < len(tail), tail[np.minimum(first, len(tail) - 1)], 0.)
+    return sigma0 * (wave_obs / edge)**3 * acc
+
+def test_lyc_tau_single_pixel():
+    """One pixel of column N at offset u: tau = N sigma0 (lambda/(1+z_u)/912)^3 bluewards of the
+    absorber's edge, and zero redwards."""
+    z0, u, ncol = 3.0, 1234.5, 1e17
+    offsets = np.array([-10., u, 2000.])
+    cols = np.array([0., ncol, 0.])
+    wave = np.linspace(3000, 4000, 2001)
+    tau = lyc.lyc_tau(cols, offsets, z0, wave)
+    onepz = (1 + z0) * np.exp(-u / lyc.C_KMS)
+    rest = wave / onepz
+    np.testing.assert_allclose(tau[rest <= 912], ncol * 6.3e-18 * (rest[rest <= 912] / 912)**3, rtol=1e-12)
+    assert np.all(tau[rest > 912] == 0)
+    assert np.any(rest > 912) and np.any(rest <= 912)
+
+def test_lyc_tau_particle_vs_numpy():
+    """LyC tau from the N_v of one synthetic particle, against an independent implementation."""
+    pos = [[4000., 500., 500.]]
+    cofm, axis = [[0., 500., 500.]], 1
+    for d in (1, -1):
+        colv = interp_start(pos, [80., 0, 0], 1e15, 300., cofm, axis, 1000., d)
+        offsets = (np.arange(colv.shape[1]) - NPAD + 0.5) * DVBIN
+        wave = np.linspace(3300, 3700, 4001)
+        tau = lyc.lyc_tau(colv, offsets, 3.0, wave)
+        assert tau.shape == (1, wave.size)
+        onepz = 4.0 * np.exp(-offsets / 299792.458)
+        ref = _tau_lyc_numpy(colv[0], onepz, wave)
+        assert ref.max() > 0
+        np.testing.assert_allclose(tau[0], ref, rtol=1e-12, atol=1e-14 * ref.max())
+
+def test_offset_redshifts_cosmology():
+    """With a cosmology, the offset is a comoving distance in front of the start."""
+    from scipy.integrate import quad
+    om, z0 = 0.3, 3.0
+    velfac = 100 * np.sqrt(om * (1 + z0)**3 + 1 - om) / (1 + z0) / 1e3
+    offsets = np.array([-2000., 0., 5000., 13000.])
+    zz = lyc.offset_redshifts(offsets, z0, {"velfac": velfac, "omega_m": om})
+    for u, z in zip(offsets, zz):
+        chi = quad(lambda x: 299792.458 / (100 * np.sqrt(om * (1 + x)**3 + 1 - om)), z, z0)[0] * 1e3
+        np.testing.assert_allclose(chi, u / velfac, rtol=1e-6, atol=1e-3)
+    #Without one, d ln(1+z) = -du/c.
+    np.testing.assert_allclose(lyc.offset_redshifts(offsets, z0), 4 * np.exp(-offsets / 299792.458) - 1, rtol=1e-14)
+
+def test_cross_sections():
+    wave = np.array([500., 800., 900., 911.7, 911.76, 912., 913.])
+    pl = lyc.sigma_powerlaw(wave)
+    ve = lyc.sigma_verner(wave)
+    assert np.all(pl[wave > 912] == 0) and np.all(ve[wave > 911.753] == 0)
+    #Verner et al. (1996): 6.3e-18 cm^2 at the edge, steeper than lambda^3 far from it.
+    np.testing.assert_allclose(ve[3], 6.3e-18, rtol=0.02)
+    np.testing.assert_allclose(ve[2] / pl[2], 1, rtol=0.03)
+    assert ve[0] / pl[0] > 1
+    tau_pl = lyc.lyc_tau([1e17], [0.], 3.0, [3000.], cross_section="powerlaw")
+    tau_ve = lyc.lyc_tau([1e17], [0.], 3.0, [3000.], cross_section="verner")
+    np.testing.assert_allclose(tau_ve / tau_pl, lyc.sigma_verner(750.) / lyc.sigma_powerlaw(750.), rtol=1e-12)
+
+# ---- The Spectra interface, on a small synthetic bigfile snapshot ----
+
+def _write_snapshot(base, npart=400, seed=0):
+    """A small MP-Gadget-like bigfile snapshot: base/PART_017."""
+    bigfile = pytest.importorskip("bigfile")
+    rng = np.random.default_rng(seed)
+    box = 10000.
+    f = bigfile.BigFile(os.path.join(base, "PART_017"), create=True)
+    hdr = f.create("Header", None, 0)
+    for key, val in (("BoxSize", [box]), ("Time", [0.25]), ("HubbleParam", [0.7]), ("Omega0", [0.3]),
+                     ("OmegaLambda", [0.7]), ("OmegaBaryon", [0.046])):
+        hdr.attrs[key] = np.array(val, dtype=np.float64)
+    hdr.attrs["TotNumPart"] = np.array([npart, 0, 0, 0, 0, 0], dtype=np.uint64)
+    hdr.attrs["UsePeculiarVelocity"] = np.array([1], dtype=np.int32)
+    hdr.close()
+    pos = rng.uniform(0, box, (npart, 3))
+    #Concentrate the gas around a few lines, so that every sightline sees some.
+    pos[:, 1:] = 500. + rng.normal(0, 150., (npart, 2))
+    blocks = {"Position": pos, "Velocity": rng.normal(0, 80, (npart, 3)).astype(np.float32),
+              "SmoothingLength": rng.uniform(200, 800, npart).astype(np.float32),
+              "Density": (10**rng.uniform(-6, -3, npart)).astype(np.float32),
+              "InternalEnergy": np.full(npart, 200., dtype=np.float32),
+              "ElectronAbundance": np.full(npart, 1.16, dtype=np.float32),
+              "NeutralHydrogenFraction": (10**rng.uniform(-5, -2, npart)).astype(np.float32)}
+    for name, data in blocks.items():
+        dtype = (data.dtype, data.shape[1]) if data.ndim == 2 else data.dtype
+        blk = f.create("0/" + name, dtype, npart, Nfile=1)
+        blk.write(0, data)
+        blk.close()
+    f.close()
+    return box
+
+def _spectra(base, **kwargs):
+    from fake_spectra import spectra
+    cofm = np.array([[0., 500., 500.], [0., 450., 520.], [3000., 500., 480.]] * 2)
+    axis = np.array([1, 1, 1, 1, 1, 1], dtype=np.int32)
+    return spectra.Spectra(17, base, cofm, axis, res=10., reload_file=True, savedir=base, savefile="spec.hdf5", quiet=True, **kwargs)
+
+def test_spectra_start_roundtrip(tmp_path):
+    base = str(tmp_path)
+    _write_snapshot(base)
+    from fake_spectra import spectra
+    start = np.array([100., 2000., 5000., 7000., 9900., 0.])
+    direction = np.array([1, -1, 1, -1, 1, -1], dtype=np.int32)
+    spec = _spectra(base, start=start, direction=direction, lyc_pad=500.)
+    colden = spec.get_col_density("H", 1)
+    colv = spec.get_colden_vel("H", 1)
+    tau = spec.get_tau_start("H", 1, 1215)
+    assert colv.shape == tau.shape == (6, spec.nbins + 2 * spec.npad)
+    assert spec.npad == int(np.ceil(500. / spec.dvbin))
+    assert spec.front_length == spec.box
+    assert np.all(colden.sum(1) > 0)
+    np.testing.assert_allclose(colv.sum(1), colden.sum(1), rtol=2e-3)
+    edges = spec.start_velocity_offsets(edges=True)
+    assert edges.size == colv.shape[1] + 1 and edges[spec.npad] == 0
+    np.testing.assert_allclose(np.diff(edges), spec.dvbin)
+    spec.save_file()
+    spec2 = spectra.Spectra(17, base, None, None, savedir=base, savefile="spec.hdf5", quiet=True, res=None)
+    np.testing.assert_array_equal(spec2.start, start)
+    np.testing.assert_array_equal(spec2.direction, direction)
+    assert spec2.npad == spec.npad and spec2.front_length == spec.front_length
+    np.testing.assert_array_equal(spec2.get_colden_vel("H", 1), colv)
+    np.testing.assert_array_equal(spec2.get_tau_start("H", 1, 1215), tau)
+    np.testing.assert_array_equal(spec2.get_col_density("H", 1), colden)
+    spec3 = spectra.Spectra(17, base, None, None, savedir=base, savefile="spec.hdf5", quiet=True, res=None, sightlines=[1, 4])
+    np.testing.assert_array_equal(spec3.start, start[[1, 4]])
+    np.testing.assert_array_equal(spec3.get_colden_vel("H", 1), colv[[1, 4]])
+
+def test_spectra_without_start(tmp_path):
+    """No start: nothing new in the savefile, and the start getters refuse."""
+    import h5py
+    base = str(tmp_path)
+    _write_snapshot(base)
+    spec = _spectra(base)
+    spec.get_col_density("H", 1)
+    with pytest.raises(ValueError):
+        spec.get_colden_vel("H", 1)
+    spec.save_file()
+    with h5py.File(os.path.join(base, "spec.hdf5"), "r") as f:
+        assert "colden_vel" not in f and "tau_start" not in f and "start" not in f["spectra"]
+    with pytest.raises(ValueError):
+        _spectra(base, start=np.zeros(6))
+
+# ---- 6/7. The mini snapshot, end to end, and the lyc_tigm cross-check ----
+
+MINI = os.path.join(os.path.dirname(__file__), "..", "..", "scratch_lyc", "mini")
+
+@pytest.fixture(scope="module")
+def mini_spectra():
+    bigfile = pytest.importorskip("bigfile")
+    if not os.path.exists(os.path.join(MINI, "PART_017")):
+        pytest.skip("mini snapshot missing: run scratch_lyc/make_mini_snapshot.py")
+    from fake_spectra import spectra
+    f = bigfile.BigFile(os.path.join(MINI, "PART_017"), "r")
+    dens = f["0/Density"][:] * f["0/NeutralHydrogenFraction"][:]
+    pos = f["0/Position"][:]
+    rng = np.random.default_rng(1)
+    #Through the densest neutral gas, and through random particles of the groups.
+    idx = np.concatenate([np.argsort(dens)[-4:], rng.choice(len(dens), 4, replace=False)])
+    cofm = pos[idx]
+    axis = np.array([1, 2, 3, 1, 2, 3, 1, 2], dtype=np.int32)
+    start = cofm[np.arange(8), axis - 1]
+    direction = np.array([1, -1] * 4, dtype=np.int32)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        spec = spectra.Spectra(17, MINI, cofm, axis, res=10., reload_file=True, savedir=tmp, quiet=True,
+                               start=start, direction=direction, lyc_pad=3000.)
+        yield spec
+
+def test_mini_snapshot_conservation(mini_spectra):
+    spec = mini_spectra
+    colden = spec.get_col_density("H", 1)
+    colv = spec.get_colden_vel("H", 1)
+    assert np.all(colden.sum(1) > 1e12)
+    np.testing.assert_allclose(colv.sum(1), colden.sum(1), rtol=2e-3)
+
+def test_lyc_tigm_crosscheck(mini_spectra):
+    """LyC tau from N_v, against lyc_tigm.absorb.absorber_taus fed the same pixels as absorbers."""
+    absorb = pytest.importorskip("lyc_tigm.absorb")
+    data = pytest.importorskip("lyc_tigm.data")
+    spec = mini_spectra
+    colv = spec.get_colden_vel("H", 1)
+    i = 4
+    offsets = spec.start_velocity_offsets()
+    cosmo = spec.lyc_cosmology()
+    keep = colv[i] > 0
+    zs = lyc.offset_redshifts(offsets[keep], spec.red, cosmo)
+    zref = spec.red
+    waves = np.arange(700., 930., 0.1)
+    tau_lyc_g, _ = absorb.absorber_taus(waves, zref, zs, colv[i][keep], data.load_lyman_coeff())
+    ref = tau_lyc_g.sum(axis=0)
+    tau = lyc.lyc_tau(colv[i], offsets, zref, waves * (1 + zref), cosmology=cosmo)
+    assert ref.max() > 1e-3
+    np.testing.assert_allclose(tau, ref, rtol=1e-10, atol=1e-12 * ref.max())

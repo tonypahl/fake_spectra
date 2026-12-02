@@ -22,6 +22,7 @@ from __future__ import print_function
 import os
 from os import path
 import shutil
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import h5py
@@ -33,7 +34,7 @@ from . import unitsystem
 from . import voigtfit
 from . import spec_utils
 from . import fluxstatistics as fstat
-from ._spectra_priv import _Particle_Interpolate
+from ._spectra_priv import _Particle_Interpolate, _Particle_Interpolate_Start
 
 from .cloudy_tables import convert_cloudy
 def _get_cloudy_table(red, cdir=None):
@@ -81,11 +82,21 @@ class Spectra:
                      read from disc, so a large file can be used without the memory to hold
                      all of it. Everything per-sightline (cofm, axis, NumLos, and the lazily
                      loaded optical depths and column densities) refers to the subset.
+            start - Start point of each sightline, shape (NumLos,), in comoving kpc/h along its axis,
+                     for get_colden_vel and get_tau_start. Only gas in front of the start counts. None
+                     (the default) leaves every other method unchanged.
+            direction - Direction from the start towards the observer along each sightline's axis:
+                     +1 or -1, shape (NumLos,). Required with start.
+            front_length - Length in front of the start (comoving kpc/h) from which gas counts.
+                     Defaults to the box size.
+            lyc_pad - Padding (km/s) at each end of the velocity grid of get_colden_vel and
+                     get_tau_start, for gas moved past the ends of the front interval by its
+                     peculiar velocity. Rounded up to whole pixels.
     """
     def __init__(self, num, base, cofm, axis, MPI=None, nbins=None, res=1., cdir=None, savefile="spectra.hdf5",
                  savedir=None, reload_file=False, spec_res = 0,load_halo=False, units=None, sf_neutral=True, turn_off_selfshield=False,
                  quiet=False, load_snapshot=True, gasprop=None, gasprop_args=None, kernel=None, use_external_Hz=None,
-                 sightlines=None):
+                 sightlines=None, start=None, direction=None, front_length=None, lyc_pad=2000.):
 
         #Present for compatibility. Functionality moved to HaloAssignedSpectra
         _= load_halo
@@ -116,6 +127,13 @@ class Spectra:
         self.velocity = {}
         self.temp = {}
         self.dens_weight_dens = {}
+        #Arrays computed from the start of each sightline: see get_colden_vel.
+        self.colden_vel = {}
+        self.tau_start = {}
+        self.start = None
+        self.direction = None
+        self.front_length = None
+        self.npad = None
         #A cache of the indices of particles near sightlines.
         self.part_ind = {}
         #The sightlines to read from the savefile, None for all of them.
@@ -185,6 +203,7 @@ class Spectra:
             if np.shape(axis) == ():
                 axis = np.array([axis])
             self.axis = axis.astype(np.int32)
+            self._set_start(start, direction)
             try:
                 self.npart = self.snapshot_set.get_npart()
                 #If we got here without a snapshot_set, we really have an IOError
@@ -250,6 +269,13 @@ class Spectra:
             # check if you asked for different H(z) than the one in the file
             if use_external_Hz:
                 assert np.isclose(self.Hz,use_external_Hz,rtol=1e-4),'Hz error'
+            if self.start is None and start is not None:
+                self._set_start(start, direction)
+        if self.start is not None:
+            if self.front_length is None:
+                self.front_length = self.box if front_length is None else float(front_length)
+            if self.npad is None:
+                self.npad = int(np.ceil(lyc_pad / self.dvbin))
         #Species we can use: Z is total metallicity
         self.species = ['H', 'He', 'C', 'N', 'O', 'Ne', 'Mg', 'Si', 'Fe', 'Z']
         #Solar abundances from Asplund 2009 / Grevasse 2010 (which is used in Cloudy 13, Hazy Table 7.4).
@@ -278,6 +304,36 @@ class Spectra:
         if not quiet:
             print(self.NumLos, " sightlines. resolution: ", self.dvbin, " z=", self.red)
 
+    def _set_start(self, start, direction):
+        """Check and store the start point and direction of each sightline."""
+        if start is None:
+            if direction is not None:
+                raise ValueError("direction needs start")
+            return
+        if direction is None:
+            raise ValueError("start needs direction (+1 or -1 for each sightline)")
+        nlos = np.size(self.axis)
+        start = np.array(np.broadcast_to(start, (nlos,)), dtype=np.float64)
+        direction = np.array(np.broadcast_to(direction, (nlos,)), dtype=np.int32)
+        if not np.all(np.abs(direction) == 1):
+            raise ValueError("direction must be +1 or -1")
+        self.start = start
+        self.direction = direction
+
+    def start_velocity_offsets(self, edges=False):
+        """Velocity offsets (km/s) of the pixels of get_colden_vel and get_tau_start: pixel centres,
+        or with edges=True the nbins + 2 npad + 1 pixel edges. Offsets are measured from the start
+        towards the observer, along direction, from the Hubble velocity of the start point."""
+        nout = self.nbins + 2 * self.npad
+        if edges:
+            return (np.arange(nout + 1) - self.npad) * self.dvbin
+        return (np.arange(nout) - self.npad + 0.5) * self.dvbin
+
+    def lyc_cosmology(self):
+        """The cosmology argument of lyc.lyc_tau and lyc.offset_redshifts for these spectra:
+        maps velocity offsets back to comoving distance, as lyc_tigm stitches boxes."""
+        return {"velfac": self.velfac, "omega_m": self.OmegaM, "omega_l": self.OmegaLambda}
+
     def save_file(self):
         """
         Saves spectra to a file, because they are slow to generate.
@@ -289,6 +345,8 @@ class Spectra:
             self._load_all_multihash(self.tau_obs, "tau_obs")
             self._load_all_multihash(self.tau, "tau")
             self._load_all_multihash(self.colden, "colden")
+            self._load_all_multihash(self.colden_vel, "colden_vel")
+            self._load_all_multihash(self.tau_start, "tau_start")
             try:
                 self._load_all_multihash(self.velocity, "velocity")
             except IOError:
@@ -343,7 +401,20 @@ class Spectra:
         #see get_dens_weighted_density for a description of what this is.
         grp_grid = f.create_group("density_weight_density")
         self._save_multihash(self.dens_weight_dens, grp_grid)
+        if self.start is not None:
+            self._save_start(f)
         f.close()
+
+    def _save_start(self, f):
+        """Save the start points and the arrays computed from them."""
+        f["spectra"]["start"] = self.start
+        f["spectra"]["direction"] = self.direction
+        for name, array in (("colden_vel", self.colden_vel), ("tau_start", self.tau_start)):
+            grp_grid = f.create_group(name)
+            grp_grid.attrs["npad"] = self.npad
+            grp_grid.attrs["dvbin"] = self.dvbin
+            grp_grid.attrs["front_length"] = self.front_length
+            self._save_multihash(array, grp_grid)
 
     def _load_all_multihash(self, array, array_name):
         """Do all allowed lazy-loading for an array.
@@ -515,6 +586,20 @@ class Spectra:
             grp = f["spectra"]
             self.cofm = self._load_sightlines(grp["cofm"])
             self.axis = self._load_sightlines(grp["axis"])
+            if "start" in grp:
+                self.start = self._load_sightlines(grp["start"])
+                self.direction = self._load_sightlines(grp["direction"])
+                self.npad = int(f["colden_vel"].attrs["npad"])
+                self.front_length = float(f["colden_vel"].attrs["front_length"])
+                grp = f["colden_vel"]
+                for elem in grp.keys():
+                    for ion in grp[elem].keys():
+                        self.colden_vel[(elem, int(ion))] = np.array([0])
+                grp = f["tau_start"]
+                for elem in grp.keys():
+                    for ion in grp[elem].keys():
+                        for line in grp[elem][ion].keys():
+                            self.tau_start[(elem, int(ion), int(float(line)))] = np.array([0])
             # older files might not have Hz stored
             if "Hz" in grid_file.attrs:
                 self.Hz = grid_file.attrs["Hz"]
@@ -527,16 +612,19 @@ class Spectra:
         neutral fraction. Note H is not special for ions other than HI."""
         return get_tau or (ion != -1 and not (elem == 'H' and ion == 1))
 
-    def _interpolate_single_file(self, nsegment, elem, ion, ll, get_tau, load_all_data_first=False):
-        """Read arrays and perform interpolation for a single file"""
-        (pos, vel, elem_den, temp, hh, amumass) = self._read_particle_data(nsegment, elem, ion, get_tau)
+    def _interpolate_single_file(self, nsegment, elem, ion, ll, get_tau, load_all_data_first=False, from_start=False):
+        """Read arrays and perform interpolation for a single file.
+        If from_start, interpolate from the start of each sightline (see get_colden_vel)."""
+        #Velocities are needed for tau, and for anything binned from the start.
+        need_vel = get_tau or from_start
+        (pos, vel, elem_den, temp, hh, amumass) = self._read_particle_data(nsegment, elem, ion, need_vel)
         if load_all_data_first:
             #Accumulate the segments and join them once at the end: appending to an array
             #inside the loop recopies everything read so far for each new segment.
             #Segments with no particles near a sightline are simply not collected.
             segments = [] if amumass is False else [(pos, vel, elem_den, temp, hh)]
             for nseg in range(1, self.snapshot_set.get_n_segments()):
-                (pos_, vel_, elem_den_, temp_, hh_, amumass_) = self._read_particle_data(nseg, elem, ion, get_tau)
+                (pos_, vel_, elem_den_, temp_, hh_, amumass_) = self._read_particle_data(nseg, elem, ion, need_vel)
                 if amumass_ is False:
                     continue
                 segments.append((pos_, vel_, elem_den_, temp_, hh_))
@@ -547,13 +635,14 @@ class Spectra:
                 hh = np.concatenate([seg[4] for seg in segments])
                 #Velocity and temperature are dummies unless we asked for them:
                 #in that case keep the dummy from the first segment we kept.
-                vel = np.concatenate([seg[1] for seg in segments], axis=0) if get_tau else segments[0][1]
-                if self._need_temp(elem, ion, get_tau):
+                vel = np.concatenate([seg[1] for seg in segments], axis=0) if need_vel else segments[0][1]
+                if self._need_temp(elem, ion, need_vel):
                     temp = np.concatenate([seg[3] for seg in segments])
                 else:
                     temp = segments[0][3]
         if amumass is False:
-            return np.zeros([np.shape(self.cofm)[0], self.nbins], dtype=np.float32)
+            nout = self.nbins + 2 * self.npad if from_start else self.nbins
+            return np.zeros([np.shape(self.cofm)[0], nout], dtype=np.float32)
         if get_tau:
             #Allow us to compute absorption profiles assuming all
             #of one element is in the absorbing state
@@ -574,6 +663,8 @@ class Spectra:
             #because C doesn't have default arguments.
             line = self.lines[("H", 1)][1215]
         # print(pos.shape, vel.shape, elem_den.shape, temp.shape, hh.shape, amumass)
+        if from_start:
+            return self._do_start_interpolation_work(pos, vel, elem_den, temp, hh, amumass, line, get_tau)
         return self._do_interpolation_work(pos, vel, elem_den, temp, hh, amumass, line, get_tau)
 
     def _read_particle_data(self, fn, elem, ion, get_tau, get_species_den=False):
@@ -716,6 +807,22 @@ class Spectra:
         hh = np.asarray(hh, dtype=np.float64)
         return _Particle_Interpolate(get_tau*1, self.nbins, self.kernel_int, self.box, self.velfac, self.atime, line.lambda_X*1e-8, gamma_X, line.fosc_X, amumass, self.tautail, pos, vel, elem_den, temp, hh, self.axis, self.cofm)
 
+    def _do_start_interpolation_work(self, pos, vel, elem_den, temp, hh, amumass, line, get_tau):
+        """As _do_interpolation_work, but only for gas in front of the start of each sightline,
+        on the grid of start_velocity_offsets."""
+        if self.start is None:
+            raise ValueError("No start points: pass start and direction to the constructor")
+        gamma_X = 0 if self.turn_off_selfshield else line.gamma_X
+        pos = np.asarray(pos, dtype=np.float64)
+        vel = np.asarray(vel, dtype=np.float64)
+        elem_den = np.asarray(elem_den, dtype=np.float64)
+        temp = np.asarray(temp, dtype=np.float64)
+        hh = np.asarray(hh, dtype=np.float64)
+        vmax = np.max(np.abs(vel)) if np.size(vel) > 0 else 0.
+        if vmax > self.npad * self.dvbin:
+            warnings.warn("Peculiar velocity %g km/s exceeds the start grid padding %g km/s: some gas may fall off the grid" % (vmax, self.npad * self.dvbin))
+        return _Particle_Interpolate_Start(get_tau*1, self.nbins, self.npad, self.kernel_int, self.box, self.velfac, self.atime, line.lambda_X*1e-8, gamma_X, line.fosc_X, amumass, self.tautail, self.front_length, pos, vel, elem_den, temp, hh, self.axis, self.cofm, np.asarray(self.start, dtype=np.float64), np.asarray(self.direction, dtype=np.int32))
+
     def get_mass_frac(self, elem, fn, npart):
         """Get the mass fraction of a given species from a snapshot.
         Arguments:
@@ -835,10 +942,12 @@ class Spectra:
         hhs = np.sum(HH, axis=1)
         return mms/hhs/self.solar[species]
 
-    def compute_spectra(self, elem, ion, ll, get_tau):
+    def compute_spectra(self, elem, ion, ll, get_tau, from_start=False):
         """
         Computes the absorption spectrum (tau (u) ) from a binned set of interpolated
         densities, velocities and temperatures.
+        If from_start, only gas in front of the start of each sightline is used,
+        on the grid of start_velocity_offsets.
 
         Optical depth is given by:
         tau (u) = sigma_X c / H(z) int_infty^infty n_x(x) V( u - x - v_pec, b(x) ) dx
@@ -851,10 +960,10 @@ class Spectra:
         arepo = self.kernel_int == 2
         if arepo :
             nsegments=1
-        result = self._interpolate_single_file(0, elem, ion, ll, get_tau, load_all_data_first=arepo)
+        result = self._interpolate_single_file(0, elem, ion, ll, get_tau, load_all_data_first=arepo, from_start=from_start)
         #Do remaining files
         for nn in range(1, nsegments):
-            tresult = self._interpolate_single_file(nn, elem, ion, ll, get_tau)
+            tresult = self._interpolate_single_file(nn, elem, ion, ll, get_tau, from_start=from_start)
             print(f"rank = {self.rank} | "+"Interpolation %.1f percent done" % (100*nn/nsegments), flush=True)
             #Add new file
             result += tresult
@@ -908,6 +1017,36 @@ class Spectra:
             colden = self.compute_spectra(elem, ion, 0, False)
             self.colden[(elem, ion)] = colden
             return colden
+
+    def get_colden_vel(self, elem, ion, force_recompute=False):
+        """Column density of gas in front of the start of each sightline, binned by redshift-space
+        velocity offset from the start (start_velocity_offsets), in [metal] ions cm^-2 per pixel.
+        Shape (NumLos, nbins + 2 npad). Needs start and direction."""
+        try:
+            if force_recompute:
+                raise KeyError
+            self._really_load_array((elem, ion), self.colden_vel, "colden_vel")
+            return self.colden_vel[(elem, ion)]
+        except KeyError:
+            colden = self.compute_spectra(elem, ion, 0, False, from_start=True)
+            self.colden_vel[(elem, ion)] = colden
+            return colden
+
+    def get_tau_start(self, elem, ion, line, number=-1, force_recompute=False):
+        """Optical depth in a line from gas in front of the start of each sightline, on the grid of
+        start_velocity_offsets. Shape (NumLos, nbins + 2 npad). Needs start and direction.
+        A particle straddling the start has its density scaled by its kernel fraction in front."""
+        try:
+            if force_recompute:
+                raise KeyError
+            self._really_load_array((elem, ion, line), self.tau_start, "tau_start")
+            tau = self.tau_start[(elem, ion, line)]
+        except KeyError:
+            tau = self.compute_spectra(elem, ion, line, True, from_start=True)
+            self.tau_start[(elem, ion, line)] = tau
+        if number >= 0:
+            tau = tau[number, :]
+        return tau
 
     def get_density(self, elem, ion, force_recompute=False):
         """Get the density in each pixel for a given species, in units of [metal] ions cm^-3."""
