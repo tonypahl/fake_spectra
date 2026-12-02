@@ -355,7 +355,7 @@ def test_cross_sections():
     pl = lyc.sigma_powerlaw(wave)
     ve = lyc.sigma_verner(wave)
     assert np.all(pl[wave > 912] == 0) and np.all(ve[wave > 911.753] == 0)
-    #Verner et al. (1996): 6.3e-18 cm^2 at the edge, steeper than lambda^3 far from it.
+    #Verner et al. (1996): 6.3e-18 cm^2 at the edge, falling more slowly than lambda^3 away from it.
     np.testing.assert_allclose(ve[3], 6.3e-18, rtol=0.02)
     np.testing.assert_allclose(ve[2] / pl[2], 1, rtol=0.03)
     assert ve[0] / pl[0] > 1
